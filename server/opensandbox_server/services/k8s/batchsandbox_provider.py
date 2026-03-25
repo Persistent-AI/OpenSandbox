@@ -489,10 +489,31 @@ class BatchSandboxProvider(WorkloadProvider):
                     # Deep-copy to avoid mutating the template object.
                     import copy
                     ic = copy.deepcopy(ic)
-                    existing_env_names = {e.get("name") for e in ic.get("env", []) if isinstance(e, dict)}
-                    for env_item in sdk_env_list:
-                        if env_item["name"] not in existing_env_names:
-                            ic.setdefault("env", []).append(env_item)
+                    sdk_env_by_name = {e["name"]: e["value"] for e in sdk_env_list}
+                    # Override existing env entries that match SDK vars.
+                    env_list = ic.get("env", [])
+                    for entry in env_list:
+                        if isinstance(entry, dict) and entry.get("name") in sdk_env_by_name:
+                            entry.clear()
+                            entry["name"] = entry.get("name") or list(sdk_env_by_name.keys())[0]
+                            # Re-assign after clear
+                    # Rebuild: replace matching entries, append new ones.
+                    new_env: list = []
+                    seen = set()
+                    for entry in env_list:
+                        if not isinstance(entry, dict):
+                            new_env.append(entry)
+                            continue
+                        name = entry.get("name")
+                        if name in sdk_env_by_name:
+                            new_env.append({"name": name, "value": sdk_env_by_name[name]})
+                            seen.add(name)
+                        else:
+                            new_env.append(entry)
+                    for name, value in sdk_env_by_name.items():
+                        if name not in seen:
+                            new_env.append({"name": name, "value": value})
+                    ic["env"] = new_env
                 prepend.append(ic)
             # Insert extra initContainers before the server-injected ones.
             spec["initContainers"] = prepend + init_containers
