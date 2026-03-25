@@ -181,8 +181,8 @@ class BatchSandboxProvider(WorkloadProvider):
                 annotations=annotations,
             )
         
-        # Extract extra pod spec fragments from template (volumes/volumeMounts only).
-        extra_volumes, extra_mounts = self._extract_template_pod_extras()
+        # Extract extra pod spec fragments from template (volumes, volumeMounts, initContainers).
+        extra_volumes, extra_mounts, extra_init_containers = self._extract_template_pod_extras()
 
         # Build init container for execd installation
         disable_ipv6_for_egress = network_policy is not None and egress_image is not None
@@ -263,7 +263,7 @@ class BatchSandboxProvider(WorkloadProvider):
             batchsandbox["spec"].pop("expireTime", None)
         else:
             batchsandbox["spec"]["expireTime"] = expires_at.isoformat()
-        self._merge_pod_spec_extras(batchsandbox, extra_volumes, extra_mounts)
+        self._merge_pod_spec_extras(batchsandbox, extra_volumes, extra_mounts, extra_init_containers, env)
         
         # Create BatchSandbox
         created = self.k8s_client.create_custom_object(
@@ -375,12 +375,17 @@ class BatchSandboxProvider(WorkloadProvider):
             "uid": created["metadata"]["uid"],
         }
 
-    def _extract_template_pod_extras(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]]]:
+    # Names of initContainers that the server always injects — skip them from template.
+    _SERVER_INIT_CONTAINERS = {"execd-installer", "task-executor-installer"}
+
+    def _extract_template_pod_extras(self) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], list[Dict[str, Any]]]:
         """
-        Extract extra volumes and volume mounts from the BatchSandbox template.
+        Extract extra volumes, volume mounts, and initContainers from the BatchSandbox template.
 
         Only these fields are supported here because runtime manifests must
         always inject execd init container, main container, and volumes.
+        initContainers provided by the server itself (execd-installer, task-executor-installer)
+        are excluded so they are not duplicated.
         """
         template = self.template_manager.get_base_template()
         spec = template.get("spec", {}) if isinstance(template, dict) else {}
@@ -400,23 +405,36 @@ class BatchSandboxProvider(WorkloadProvider):
                 target = containers[0]
             extra_mounts = target.get("volumeMounts", []) or []
 
+        # Extract extra initContainers, skipping ones the server always injects.
+        extra_init_containers: list[Dict[str, Any]] = []
+        for ic in template_spec.get("initContainers", []) or []:
+            if not isinstance(ic, dict):
+                continue
+            if ic.get("name") in self._SERVER_INIT_CONTAINERS:
+                continue
+            extra_init_containers.append(ic)
+
         if not isinstance(extra_volumes, list):
             extra_volumes = []
         if not isinstance(extra_mounts, list):
             extra_mounts = []
-        return extra_volumes, extra_mounts
+        return extra_volumes, extra_mounts, extra_init_containers
 
     def _merge_pod_spec_extras(
         self,
         batchsandbox: Dict[str, Any],
         extra_volumes: list[Dict[str, Any]],
         extra_mounts: list[Dict[str, Any]],
+        extra_init_containers: list[Dict[str, Any]] | None = None,
+        sdk_env: Dict[str, str] | None = None,
     ) -> None:
         """
-        Merge extra volumes/volumeMounts into the runtime-generated pod spec.
+        Merge extra volumes/volumeMounts/initContainers into the runtime-generated pod spec.
 
         This keeps execd injections intact while allowing user templates to
         provide additional read-only mounts (e.g., shared skills directory).
+        SDK env vars (from Sandbox.create({ env: {...} })) are injected into
+        each extra initContainer so that values like LAKEFS_BRANCH propagate.
         """
         try:
             spec = batchsandbox["spec"]["template"]["spec"]
@@ -454,6 +472,30 @@ class BatchSandboxProvider(WorkloadProvider):
                 mounts.append(mnt)
                 existing.add(name)
             main_container["volumeMounts"] = mounts
+
+        # Prepend extra initContainers from the template (e.g. vfs-mount sidecar).
+        # SDK env vars are injected so that values like LAKEFS_BRANCH propagate.
+        if extra_init_containers:
+            init_containers = spec.get("initContainers", []) or []
+            existing_ic_names = {ic.get("name") for ic in init_containers if isinstance(ic, dict)}
+            sdk_env_list = [{"name": k, "value": v} for k, v in (sdk_env or {}).items()]
+            prepend: list[Dict[str, Any]] = []
+            for ic in extra_init_containers:
+                if not isinstance(ic, dict):
+                    continue
+                if ic.get("name") in existing_ic_names:
+                    continue
+                if sdk_env_list:
+                    # Deep-copy to avoid mutating the template object.
+                    import copy
+                    ic = copy.deepcopy(ic)
+                    existing_env_names = {e.get("name") for e in ic.get("env", []) if isinstance(e, dict)}
+                    for env_item in sdk_env_list:
+                        if env_item["name"] not in existing_env_names:
+                            ic.setdefault("env", []).append(env_item)
+                prepend.append(ic)
+            # Insert extra initContainers before the server-injected ones.
+            spec["initContainers"] = prepend + init_containers
 
     # TODO: support empty cmd or env
     def _build_task_template(

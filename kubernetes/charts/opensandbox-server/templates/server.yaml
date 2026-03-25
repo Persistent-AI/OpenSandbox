@@ -58,6 +58,10 @@ data:
   config.toml: |
 {{ .Values.configToml | indent 4 }}
 {{ include "opensandbox-server.ingressConfigToml" . | indent 4 }}
+{{- if .Values.batchsandboxTemplate }}
+  batchsandbox-template.yaml: |
+{{ .Values.batchsandboxTemplate | indent 4 }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -97,6 +101,12 @@ spec:
               mountPath: /etc/opensandbox/config.toml
               subPath: config.toml
               readOnly: true
+            {{- if .Values.batchsandboxTemplate }}
+            - name: config
+              mountPath: /etc/opensandbox/batchsandbox-template.yaml
+              subPath: batchsandbox-template.yaml
+              readOnly: true
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /health
