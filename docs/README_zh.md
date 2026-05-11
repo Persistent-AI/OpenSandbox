@@ -38,55 +38,82 @@
 
 中文 | [English](../README.md)
 
-OpenSandbox 是一个面向 AI 应用场景设计的「通用沙箱平台」，为LLM相关的能力（命令执行、文件操作、代码执行、浏览器操作、Agent 运行等）提供 **多语言 SDK、沙箱接口协议和沙箱运行时**。
+OpenSandbox 是一个面向 AI 应用的**通用沙箱平台**，提供多语言 SDK、统一的沙箱 API，以及 Docker/Kubernetes 运行时，适用于 Coding Agent、GUI Agent、Agent 评测、AI 代码执行和强化学习训练等场景。
 
 OpenSandbox 已进入 [CNCF Landscape](https://landscape.cncf.io/?item=orchestration-management--scheduling-orchestration--opensandbox)。
 
 ## 核心特性
 
-- **多语言 SDK**：提供 Python、Java/Kotlin、JavaScript/TypeScript、C#/.NET 等语言的客户端 SDK，Go SDK 仍在规划中。
+- **多语言 SDK**：提供 Python、Java/Kotlin、JavaScript/TypeScript、C#/.NET、Go 的沙箱 SDK。
 - **沙箱协议**：定义了沙箱生命周期管理 API 和沙箱执行 API。你可以通过这些沙箱协议扩展自己的沙箱运行时。
 - **沙箱运行时**：沙箱全生命周期管理，支持 Docker 和[自研高性能 Kubernetes 运行时](../kubernetes)，实现本地运行、企业级大规模分布式沙箱调度。
 - **沙箱环境**：内置 Command、Filesystem、Code Interpreter 实现。并提供 Coding Agent（Claude Code 等）、浏览器自动化（Chrome、Playwright）和桌面环境（VNC、VS Code）等示例。
 - **网络策略**：提供统一的 [Ingress Gateway](../components/ingress) 实现，并支持多种路由策略；提供单实例级别的沙箱[出口网络限制](../components/egress)。
 - **强隔离安全**：支持 gVisor、Kata Containers 和 Firecracker 微虚拟机等安全容器运行时，为沙箱工作负载与宿主机之间提供增强的安全隔离。详见 [安全容器运行时指南](secure-container.md)。
 
-## 使用示例
+## SDKs
 
-### 沙箱基础操作
+Python:
+
+```bash
+pip install opensandbox
+```
+
+Java/Kotlin (Gradle Kotlin DSL):
+
+```kotlin
+dependencies {
+    implementation("com.alibaba.opensandbox:sandbox:{latest_version}")
+}
+```
+
+Java/Kotlin (Maven):
+
+```xml
+<dependency>
+    <groupId>com.alibaba.opensandbox</groupId>
+    <artifactId>sandbox</artifactId>
+    <version>{latest_version}</version>
+</dependency>
+```
+
+JavaScript/TypeScript:
+
+```bash
+npm install @alibaba-group/opensandbox
+```
+
+C#/.NET:
+
+```bash
+dotnet add package Alibaba.OpenSandbox
+```
+
+Go:
+
+```bash
+go get github.com/alibaba/OpenSandbox/sdks/sandbox/go
+```
+
+## 快速开始
 
 环境要求：
 
 - Docker（本地运行必需）
-- Python 3.10+（本地 runtime 和快速开始）
+- Python 3.10+（示例和本地运行所需）
 
-#### 1. 安装并配置 Server
-
-```bash
-uv pip install opensandbox-server
-opensandbox-server init-config ~/.sandbox.toml --example docker-zh
-```
-
-> 如果需要开发或使用源码编译，可通过clone仓库进行开发。
-> 
-> ```bash
-> git clone https://github.com/alibaba/OpenSandbox.git
-> cd OpenSandbox/server
-> uv sync
-> cp opensandbox_server/examples/example.config.zh.toml ~/.sandbox.toml # 从源码目录复制配置文件
-> uv run python -m opensandbox_server.main # Start the service
-> ```
-
-#### 2. 启动沙箱 Server
+### 安装并配置 Sandbox Server
 
 ```bash
-opensandbox-server
+uvx opensandbox-server init-config ~/.sandbox.toml --example docker
 
-# Show help
-opensandbox-server -h
+uvx opensandbox-server
+
+# 查看帮助
+# uvx opensandbox-server -h
 ```
 
-#### 3. 创建代码解释器，并在沙箱中执行命令
+### 创建 Code Interpreter 并执行命令/代码
 
 安装 Code Interpreter SDK
 
@@ -108,7 +135,7 @@ async def main() -> None:
     # 1. Create a sandbox
     sandbox = await Sandbox.create(
         "sandbox-registry.cn-zhangjiakou.cr.aliyuncs.com/opensandbox/code-interpreter:v1.0.2",
-        entrypoint= ["/opt/opensandbox/code-interpreter.sh"],
+        entrypoint=["/opt/opensandbox/code-interpreter.sh"],
         env={"PYTHON_VERSION": "3.11"},
         timeout=timedelta(minutes=10),
     )
@@ -160,20 +187,15 @@ OpenSandbox 提供了丰富的示例来演示不同场景下的沙箱使用方�
 
 - **[code-interpreter](../examples/code-interpreter/README.md)** - Code Interpreter SDK 的端到端沙箱流程示例。
 - **[aio-sandbox](../examples/aio-sandbox/README.md)** - 使用 OpenSandbox SDK 与 agent-sandbox 的一体化沙箱示例。
-- **[agent-sandbox](../examples/agent-sandbox/README.md)** - 通过 kubernetes-sigs/agent-sandbox 在 Kubernetes 上运行 OpenSandbox。
+- **[agent-sandbox](../examples/agent-sandbox/README.md)** - 通过 [kubernetes-sigs/agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox) 在 Kubernetes 上运行 OpenSandbox。
+- **卷存储** — [Docker PVC / 命名卷](../examples/docker-pvc-volume-mount/README.md)、[Docker OSSFS](../examples/docker-ossfs-volume-mount/README.md)、[Kubernetes PVC](../examples/kubernetes-pvc-volume-mount/README.md)：持久化与共享存储用法。
 
 #### 🤖 Coding Agent 集成
 
-在 OpenSandbox 中，集成各类 Coding Agent，包括 Claude Code、Google Gemini、OpenAI Codex、Kimi CLI 等。
-
-- **[claude-code](../examples/claude-code/README.md)** - 在 OpenSandbox 中运行 Claude Code。
-- **[gemini-cli](../examples/gemini-cli/README.md)** - 在 OpenSandbox 中运行 Google Gemini CLI。
-- **[codex-cli](../examples/codex-cli/README.md)** - 在 OpenSandbox 中运行 OpenAI Codex CLI。
-- **[kimi-cli](../examples/kimi-cli/README.md)** - 在 OpenSandbox 中运行 [Kimi CLI](https://github.com/MoonshotAI/kimi-cli)（Moonshot AI）。
+- **Coding CLI** — [Claude Code](../examples/claude-code/README.md)、[Gemini CLI](../examples/gemini-cli/README.md)、[OpenAI Codex CLI](../examples/codex-cli/README.md)、[Qwen Code](../examples/qwen-code/README.md)、[Kimi CLI](../examples/kimi-cli/README.md)：在 OpenSandbox 中运行各厂商 CLI。
 - **[langgraph](../examples/langgraph/README.md)** - 基于 LangGraph 状态机编排沙箱任务与回退重试。
 - **[google-adk](../examples/google-adk/README.md)** - 使用 Google ADK 通过 OpenSandbox 工具读写文件并执行命令。
-- **[nullclaw](../examples/nullclaw/README.md)** - 在沙箱中启动 Nullclaw Gateway。
-- **[openclaw](../examples/openclaw/README_zh.md)** - 在沙箱中启动 OpenClaw Gateway。
+- **[openclaw](../examples/openclaw/README.md)** - 在沙箱中启动 OpenClaw Gateway。
 
 #### 🌐 浏览器与桌面环境
 

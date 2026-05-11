@@ -231,12 +231,14 @@ SandboxPool pool = SandboxPool.builder()
     .poolName("demo-pool")
     .ownerId("worker-1")
     .maxIdle(3)
+    .warmupReadyTimeout(Duration.ofSeconds(45))
     .stateStore(new InMemoryPoolStateStore()) // single-node store
     .connectionConfig(config)
     .creationSpec(
         PoolCreationSpec.builder()
             .image("ubuntu:22.04")
             .entrypoint(java.util.List.of("tail", "-f", "/dev/null"))
+            .extension("storage.id", "dataset-001")
             .build()
     )
     .build();
@@ -255,11 +257,15 @@ pool.shutdown(true);
 Pool lifecycle semantics:
 - `acquire()` is only allowed when pool state is `RUNNING`.
 - In `DRAINING` / `STOPPED`, `acquire()` throws `PoolNotRunningException`.
+- `maxIdle` is the target/cap for ready idle sandboxes. It is not a global limit
+  on borrowed sandboxes or sandboxes created by `AcquirePolicy.DIRECT_CREATE`.
 - `ownerId` is the lock owner identity (node/process id), not the pool identifier.
   If omitted, SDK auto-generates a UUID-based default.
+- Use `warmupSandboxPreparer(...)` if you need to prepare a sandbox after warmup readiness succeeds and before it is put into the idle pool.
 
 
-> For distributed deployment, your application must provide a `PoolStateStore` implementation and ensure it satisfies distributed semantics (atomic idle take, idempotent put/remove, lock ownership/renewal, pool isolation, and consistent counters).
+> For distributed deployment, use the optional `com.alibaba.opensandbox:sandbox-pool-redis` module or provide a custom `PoolStateStore` implementation. The Redis module accepts a caller-managed Jedis client, so your application keeps ownership of Redis connection configuration and lifecycle. Nodes sharing the same pool namespace must use the same sandbox creation and warmup definition; use a new `poolName` or namespace when changing that definition. Configure `primaryLockTtl` greater than `warmupReadyTimeout` plus expected warmup preparer time and buffer, otherwise leadership may expire while a node is creating idle sandboxes.
+> In distributed mode, `resize(maxIdle)` can be called from any node. The call returns after the target is stored in the shared state store; the current primary applies replenish or shrink work during periodic reconcile. Use `resize(0)` and wait for `snapshot().idleCount == 0` when you need to drain the distributed idle buffer; `releaseAllIdle()` is only a best-effort cleanup pass.
 
 ## Configuration
 
@@ -314,6 +320,7 @@ The `Sandbox.builder()` allows configuring the sandbox environment.
 | `resource`     | CPU and memory limits                    | `{"cpu": "1", "memory": "2Gi"}` |
 | `env`          | Environment variables                    | Empty                           |
 | `metadata`     | Custom metadata tags                     | Empty                           |
+| `extensions`   | Opaque server-side extension parameters  | Empty                           |
 | `networkPolicy` | Optional outbound network policy (egress) | -                             |
 | `readyTimeout` | Max time to wait for sandbox to be ready | 30 seconds                      |
 
@@ -334,6 +341,7 @@ Sandbox sandbox = Sandbox.builder()
     })
     .env("PYTHONPATH", "/app")
     .metadata("project", "demo")
+    .extension("storage.id", "dataset-001")
     .networkPolicy(
         NetworkPolicy.builder()
             .defaultAction(NetworkPolicy.DefaultAction.DENY)
