@@ -1,5 +1,5 @@
 #
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -21,10 +21,67 @@ Protocol for direct egress sidecar operations.
 
 from typing import Protocol
 
-from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule
+from opensandbox.models.sandboxes import (
+    Credential,
+    CredentialBinding,
+    CredentialBindingMetadata,
+    CredentialBindingMutationSet,
+    CredentialMetadata,
+    CredentialMutationSet,
+    CredentialVaultState,
+    NetworkPolicy,
+    NetworkRule,
+)
 
 
-class Egress(Protocol):
+class CredentialVault(Protocol):
+    """Sandbox-scoped Credential Vault facade."""
+
+    async def create(
+        self,
+        *,
+        credentials: list[Credential | dict[str, object]],
+        bindings: list[CredentialBinding | dict[str, object]],
+    ) -> CredentialVaultState:
+        """Create a sandbox-local Credential Vault."""
+        ...
+
+    async def get(self) -> CredentialVaultState:
+        """Get sanitized Credential Vault state."""
+        ...
+
+    async def patch(
+        self,
+        *,
+        expected_revision: int | None = None,
+        credentials: CredentialMutationSet | dict[str, object] | None = None,
+        bindings: CredentialBindingMutationSet | dict[str, object] | None = None,
+    ) -> CredentialVaultState:
+        """Atomically patch sandbox-local credentials and bindings."""
+        ...
+
+    async def delete(self) -> None:
+        """Delete the sandbox-local Credential Vault."""
+        ...
+
+    async def list_credentials(self) -> list[CredentialMetadata]:
+        """List sanitized credential metadata."""
+        ...
+
+    async def get_credential(self, name: str) -> CredentialMetadata:
+        """Get sanitized metadata for one credential."""
+        ...
+
+    async def list_bindings(self) -> list[CredentialBindingMetadata]:
+        """List sanitized binding metadata."""
+        ...
+
+    async def get_binding(self, name: str) -> CredentialBindingMetadata:
+        """Get sanitized metadata for one binding."""
+        ...
+
+
+class Egress(CredentialVault, Protocol):
     """Direct runtime egress policy service."""
 
     async def get_policy(self) -> NetworkPolicy:
@@ -45,6 +102,20 @@ class Egress(Protocol):
         - Existing rules for other targets remain in place.
         - Within one patch payload, the first rule for a target wins.
         - The current defaultAction is preserved.
+
+        Raises:
+            SandboxException: if the operation fails
+        """
+        ...
+
+    async def delete_rules(self, targets: list[str]) -> None:
+        """
+        Delete egress rules by target via the sidecar policy API.
+
+        Each entry is a FQDN or wildcard domain. Matching rules are removed
+        from the currently enforced policy. Targets not present in the policy
+        are silently ignored (idempotent). The current defaultAction is
+        preserved.
 
         Raises:
             SandboxException: if the operation fails

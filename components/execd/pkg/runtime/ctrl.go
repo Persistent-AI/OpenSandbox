@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,18 +31,22 @@ var kernelWaitingBackoff = wait.Backoff{
 	Duration: 500 * time.Millisecond,
 	Factor:   1.5,
 	Jitter:   0.1,
+	Cap:      5 * time.Second,
 }
 
 // Controller manages code execution across runtimes.
 type Controller struct {
 	baseURL                 string
 	token                   string
+	jupyterRuntimeRoot      string
+	jupyterRuntimeUID       *int
 	mu                      sync.RWMutex
 	jupyterClientMap        sync.Map // map[sessionID]*jupyterKernel
 	defaultLanguageSessions sync.Map // map[Language]string
 	commandClientMap        sync.Map // map[sessionID]*commandKernel
 	bashSessionClientMap    sync.Map // map[sessionID]*bashSession
 	ptySessionMap           sync.Map // map[sessionID]*ptySession
+	isolatedSessionMap      sync.Map // map[sessionID]*isolatedSession
 	db                      *sql.DB
 	dbOnce                  sync.Once
 }
@@ -67,7 +71,6 @@ type commandKernel struct {
 	content      string
 }
 
-// NewController creates a runtime controller.
 func NewController(baseURL, token string) *Controller {
 	return &Controller{
 		baseURL: baseURL,

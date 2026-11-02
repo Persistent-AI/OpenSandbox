@@ -1,4 +1,4 @@
-// Copyright 2026 Alibaba Group Holding Ltd.
+// Copyright 2026 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -35,7 +36,9 @@ func readPolicyRequestBody(r *http.Request) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(body)), nil
+	raw := strings.TrimSpace(string(body))
+	log.Infof("policy API: request body (%s %s): %s", r.Method, r.URL.Path, raw)
+	return raw, nil
 }
 
 func patchMergedPolicy(base *policy.NetworkPolicy, patchRules []policy.EgressRule) (*policy.NetworkPolicy, error) {
@@ -83,12 +86,49 @@ func mergeEgressRules(base, additions []policy.EgressRule) []policy.EgressRule {
 	return out
 }
 
-// mergeKey: domain targets lowercased for dedupe; IP/CIDR left as-is.
-func mergeKey(r policy.EgressRule) string {
-	if r.Target == "" {
-		return r.Target
+// removeRulesByTarget removes rules matching targets (domains
+// case-insensitively, misses ignored). An explicit empty entry addresses
+// port-only rules: listing "" removes all of them.
+func removeRulesByTarget(rules []policy.EgressRule, targets []string) (kept, removed []policy.EgressRule) {
+	if len(targets) == 0 || len(rules) == 0 {
+		return rules, nil
 	}
-	return strings.ToLower(r.Target)
+	removeSet := make(map[string]struct{}, len(targets))
+	removePortOnly := false
+	for _, t := range targets {
+		key := strings.ToLower(strings.TrimSpace(t))
+		if key == "" {
+			removePortOnly = true
+			continue
+		}
+		removeSet[key] = struct{}{}
+	}
+	kept = make([]policy.EgressRule, 0, len(rules))
+	for _, r := range rules {
+		_, targetListed := removeSet[strings.ToLower(r.Target)]
+		if targetListed || (removePortOnly && r.Target == "") {
+			removed = append(removed, r)
+		} else {
+			kept = append(kept, r)
+		}
+	}
+	return kept, removed
+}
+
+// mergeKey: (lowercased target, sorted ports) — differently-scoped rules
+// must not evict each other.
+func mergeKey(r policy.EgressRule) string {
+	key := strings.ToLower(r.Target)
+	if len(r.Ports) == 0 {
+		return key
+	}
+	ports := append([]int(nil), r.Ports...)
+	sort.Ints(ports)
+	portStrs := make([]string, len(ports))
+	for i, port := range ports {
+		portStrs[i] = strconv.Itoa(port)
+	}
+	return key + "|ports=" + strings.Join(portStrs, ",")
 }
 
 func maxEgressRulesFromEnv() int {

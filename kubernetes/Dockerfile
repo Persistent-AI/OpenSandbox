@@ -1,4 +1,4 @@
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 # 
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,10 +13,11 @@
 # limitations under the License.
 
 # Build the manager binary
-FROM golang:1.24 AS builder
+FROM golang:1.25.12-alpine AS builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG GOFLAGS=
+ARG GOPROXY=https://proxy.golang.org,direct
 ARG LDFLAGS=
 ARG CGO_ENABLED=0
 ARG CC=
@@ -28,12 +29,11 @@ ARG CGO_CXXFLAGS=
 ARG CGO_LDFLAGS=
 
 WORKDIR /workspace
+RUN apk add --no-cache git
 # Copy the Go Modules manifests
 COPY go.mod go.mod
 COPY go.sum go.sum
-# cache deps before building and copying source so that we don't need to re-download as much
-# and so that source changes don't invalidate our downloaded layer
-RUN GOPROXY=https://goproxy.cn,direct go mod download
+RUN GOPROXY="${GOPROXY}" go mod download
 
 # Copy the go source
 COPY cmd/ cmd/
@@ -48,6 +48,8 @@ COPY internal/ internal/
 # by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
 RUN echo "Building for $TARGETOS/$TARGETARCH"
 ARG PACKAGE=./cmd/controller
+ARG COMMIT_ID=unknown
+ARG BUILD_DATE=unknown
 RUN if [ -n "${CC}" ]; then export CC; fi; \
     if [ -n "${CXX}" ]; then export CXX; fi; \
     export CGO_ENABLED="${CGO_ENABLED}" GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH}" \
@@ -55,12 +57,12 @@ RUN if [ -n "${CC}" ]; then export CC; fi; \
            CGO_CXXFLAGS="${CGO_CXXFLAGS:-${CXXFLAGS}}" \
            CGO_LDFLAGS="${CGO_LDFLAGS}"; \
     go build ${GOFLAGS} -trimpath -buildvcs=false \
-    -ldflags "${LDFLAGS} -buildid= -B none" \
+    -ldflags "${LDFLAGS} -buildid= -B none -X main.commitID=${COMMIT_ID} -X main.buildDate=${BUILD_DATE}" \
     -o server ${PACKAGE}
 
 # Use golang image as base to ensure nsenter (util-linux) is available
 # distroless does not contain shell or nsenter
-FROM golang:1.24
+FROM golang:1.25.12-alpine
 ARG USERID=65532
 WORKDIR /workspace
 COPY --from=builder /workspace/server .

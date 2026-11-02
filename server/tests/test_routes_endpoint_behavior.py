@@ -1,4 +1,4 @@
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -18,6 +18,10 @@ from fastapi.testclient import TestClient
 
 from opensandbox_server.api import lifecycle
 from opensandbox_server.api.schema import Endpoint
+from opensandbox_server.services.constants import (
+    OPEN_SANDBOX_INGRESS_HEADER,
+    OPEN_SANDBOX_SECURE_ACCESS_HEADER,
+)
 
 
 def test_get_endpoint_returns_service_result(
@@ -45,6 +49,30 @@ def test_get_endpoint_returns_service_result(
     assert calls == [("sbx-001", 44772)]
 
 
+def test_get_endpoint_preserves_ingress_header(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(
+                endpoint="gateway.example.com",
+                headers={OPEN_SANDBOX_INGRESS_HEADER: "sbx-001-44772"},
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.get(
+        "/v1/sandboxes/sbx-001/endpoints/44772",
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["headers"] == {OPEN_SANDBOX_INGRESS_HEADER: "sbx-001-44772"}
+
+
 def test_get_endpoint_use_server_proxy_rewrites_url(
     client: TestClient,
     auth_headers: dict,
@@ -59,6 +87,59 @@ def test_get_endpoint_use_server_proxy_rewrites_url(
 
     response = client.get(
         "/v1/sandboxes/sbx-001/endpoints/44772",
+        params={"use_server_proxy": "true"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    # The mount prefix the client came through (/v1) must be preserved: the
+    # proxy routes live under the same prefix, and on shared hosts the bare
+    # root path belongs to a different backend.
+    assert response.json()["endpoint"] == "testserver/v1/sandboxes/sbx-001/proxy/44772"
+
+
+def test_get_endpoint_use_server_proxy_omits_ingress_header(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(
+                endpoint="gateway.example.com",
+                headers={
+                    OPEN_SANDBOX_INGRESS_HEADER.lower(): "sbx-001-44772",
+                    OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token",
+                },
+            )
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.get(
+        "/v1/sandboxes/sbx-001/endpoints/44772",
+        params={"use_server_proxy": "true"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["headers"] == {OPEN_SANDBOX_SECURE_ACCESS_HEADER: "secure-token"}
+
+
+def test_get_endpoint_use_server_proxy_without_mount_prefix(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(endpoint="10.57.1.91:40109/proxy/44772")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.get(
+        "/sandboxes/sbx-001/endpoints/44772",
         params={"use_server_proxy": "true"},
         headers=auth_headers,
     )
@@ -91,7 +172,34 @@ def test_get_endpoint_use_server_proxy_prefers_server_eip(
     )
 
     assert response.status_code == 200
-    assert response.json()["endpoint"] == "sandbox.example.com/opensandbox/sandboxes/sbx-001/proxy/44772"
+    assert (
+        response.json()["endpoint"]
+        == "sandbox.example.com/opensandbox/sandboxes/sbx-001/proxy/44772"
+    )
+
+
+def test_get_endpoint_rejects_server_proxy_with_expires(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            raise AssertionError("signed endpoint resolution should not run")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    response = client.get(
+        "/v1/sandboxes/sbx-001/endpoints/44772",
+        params={"use_server_proxy": "true", "expires": "2000000000"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["code"] == "SANDBOX::INVALID_PARAMETER"
+    assert "use_server_proxy cannot be combined with expires" in payload["message"]
 
 
 def test_get_endpoint_rejects_non_numeric_port(
@@ -153,3 +261,30 @@ def test_get_endpoint_unsigned_when_expires_omitted(
 
     assert response.status_code == 200
     assert captured.get("expires") is None
+
+
+def test_get_endpoint_reports_template_runtime_source_for_fsb_ids(
+    client: TestClient,
+    auth_headers: dict,
+    monkeypatch,
+) -> None:
+    class StubService:
+        @staticmethod
+        def get_endpoint(sandbox_id: str, port: int, **kwargs) -> Endpoint:
+            return Endpoint(endpoint=f"{sandbox_id}-endpoint")
+
+    monkeypatch.setattr(lifecycle, "sandbox_service", StubService())
+
+    fsb_response = client.get(
+        "/v1/sandboxes/fsb-abc123/endpoints/44772",
+        headers=auth_headers,
+    )
+    assert fsb_response.status_code == 200
+    assert fsb_response.headers["OPEN-SANDBOX-ORIGIN"] == "template"
+
+    container_response = client.get(
+        "/v1/sandboxes/sbx-001/endpoints/44772",
+        headers=auth_headers,
+    )
+    assert container_response.status_code == 200
+    assert "OPEN-SANDBOX-ORIGIN" not in container_response.headers

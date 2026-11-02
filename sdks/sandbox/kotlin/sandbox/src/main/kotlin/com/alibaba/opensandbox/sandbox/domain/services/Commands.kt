@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 Alibaba Group Holding Ltd.
+ * Copyright 2025 The OpenSandbox Authors
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -21,7 +21,8 @@ import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.CommandSta
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.Execution
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunCommandRequest
 import com.alibaba.opensandbox.sandbox.domain.models.execd.executions.RunInSessionRequest
-import kotlin.time.Duration
+import java.time.Duration
+import kotlin.time.toJavaDuration
 
 /**
  * Command execution operations for sandbox environments.
@@ -52,6 +53,28 @@ interface Commands {
     fun run(command: String): Execution {
         return run(RunCommandRequest.builder().command(command).build())
     }
+
+    /**
+     * Persists an environment variable for future commands and sessions.
+     *
+     * Appends `KEY=VALUE` to the sandbox env file that the runtime loads for
+     * every command and session (the file pointed to by the sandbox's
+     * `EXECD_ENVS` variable, resolved inside the sandbox). Keys must match
+     * `[A-Za-z_][A-Za-z0-9_]*`. Values without a single quote are stored
+     * verbatim; values containing a single quote use the env file's
+     * double-quoted form, in which shell-style `$NAME` sequences may be
+     * expanded when the runtime loads the file. The file is append-only: when
+     * a key is written multiple times, the last entry wins.
+     *
+     * @param key Environment variable name
+     * @param value Environment variable value
+     * @throws InvalidArgumentException if key or value is invalid
+     * @throws SandboxException if the sandbox fails to persist the variable
+     */
+    fun setEnv(
+        key: String,
+        value: String,
+    )
 
     /**
      * Interrupts and terminates a running command execution.
@@ -115,14 +138,31 @@ interface Commands {
         workingDirectory: String? = null,
         timeout: Duration? = null,
     ): Execution {
-        return runInSession(
-            sessionId,
+        val builder =
             RunInSessionRequest.builder()
                 .command(command)
                 .workingDirectory(workingDirectory)
-                .timeout(timeout)
-                .build(),
-        )
+        if (timeout != null) {
+            builder.timeout(timeout)
+        }
+        return runInSession(sessionId, builder.build())
+    }
+
+    @Deprecated(
+        message = "Use java.time.Duration instead.",
+        replaceWith =
+            ReplaceWith(
+                "runInSession(sessionId, command, workingDirectory, timeout.toJavaDuration())",
+                "kotlin.time.toJavaDuration",
+            ),
+    )
+    fun runInSession(
+        sessionId: String,
+        command: String,
+        workingDirectory: String? = null,
+        timeout: kotlin.time.Duration,
+    ): Execution {
+        return runInSession(sessionId, command, workingDirectory, timeout.toJavaDuration())
     }
 
     /**

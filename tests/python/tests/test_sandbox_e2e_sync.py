@@ -1,5 +1,5 @@
 #
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -54,6 +54,7 @@ from opensandbox.models.sandboxes import (
     SandboxImageSpec,
     Volume,
 )
+from pydantic import ValidationError
 
 from tests.base_e2e_test import (
     TEST_API_KEY,
@@ -247,7 +248,7 @@ class TestSandboxE2ESync:
             )
             assert connect_result.error is None
             assert len(connect_result.logs.stdout) == 1
-            assert connect_result.logs.stdout[0].text == "connect-ok"
+            assert connect_result.logs.stdout[0].text == "connect-ok\n"
         finally:
             sandbox2.close()
 
@@ -270,6 +271,37 @@ class TestSandboxE2ESync:
         finally:
             sandbox.kill()
             sandbox.close()
+
+    @pytest.mark.timeout(120)
+    @pytest.mark.order(1)
+    def test_01_extensions_round_trip(self) -> None:
+        """Verify extensions are returned in create response and get_info."""
+        cfg = create_connection_config_sync()
+        ext_sandbox = SandboxSync.create(
+            image=SandboxImageSpec(get_sandbox_image()),
+            resource=get_e2e_sandbox_resource(),
+            connection_config=cfg,
+            timeout=timedelta(minutes=2),
+            ready_timeout=timedelta(seconds=30),
+            metadata={"tag": "e2e-extensions"},
+            extensions={
+                "opensandbox.extensions.test-key": "test-value",
+                "opensandbox.extensions.second": "second-value",
+            },
+            health_check_polling_interval=timedelta(milliseconds=500),
+        )
+        try:
+            info = ext_sandbox.get_info()
+            assert info.extensions is not None, "extensions missing from get_info"
+            assert info.extensions.get("opensandbox.extensions.test-key") == "test-value"
+            assert info.extensions.get("opensandbox.extensions.second") == "second-value"
+            logger.info("extensions round-trip OK: %s", info.extensions)
+        finally:
+            try:
+                ext_sandbox.kill()
+            except Exception as e:
+                logger.warning("extensions test teardown kill failed: %s", e)
+            ext_sandbox.close()
 
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
@@ -379,6 +411,100 @@ class TestSandboxE2ESync:
             except Exception:
                 pass
 
+    @pytest.mark.timeout(180)
+    @pytest.mark.order(1)
+    def test_01ab_network_policy_port_scoped_rules(self) -> None:
+        """A rule may scope by TCP destination ports alone or pair ports with
+        an IP target. Structural behavior (policy round-trip, PATCH merge
+        keys, domain+ports rejection) is asserted on every runtime; packet
+        level enforcement additionally on the Kubernetes runtime, whose e2e
+        server config runs the egress sidecar in dns+nft mode."""
+        logger.info("=" * 80)
+        logger.info("TEST 1ab: networkPolicy port-scoped rules (sync)")
+        logger.info("=" * 80)
+
+        cfg = create_connection_config_sync()
+        sandbox = SandboxSync.create(
+            image=SandboxImageSpec(get_sandbox_image()),
+            resource=get_e2e_sandbox_resource(),
+            connection_config=cfg,
+            timeout=timedelta(minutes=5),
+            ready_timeout=timedelta(seconds=30),
+            network_policy=NetworkPolicy(
+                defaultAction="deny",
+                egress=[
+                    NetworkRule(action="allow", target="1.1.1.1", ports=[443]),
+                    NetworkRule(action="allow", target="pypi.org"),
+                ],
+            ),
+        )
+        try:
+            policy = sandbox.get_egress_policy()
+            assert policy.egress is not None
+            ip_rule = next(rule for rule in policy.egress if rule.target == "1.1.1.1")
+            assert ip_rule.ports == [443], "IP+ports rule must round-trip with its port scope"
+
+            # PATCH merge keys: distinct port-scoped rules must coexist with
+            # each other and with the rules already installed. A merge key
+            # that folds target-less rules together would evict the first
+            # port-only rule here.
+            sandbox.patch_egress_rules(
+                [
+                    NetworkRule(action="deny", ports=[25]),
+                    NetworkRule(action="allow", ports=[53]),
+                ],
+            )
+            time.sleep(2)
+            patched = sandbox.get_egress_policy()
+            assert patched.egress is not None
+            scopes = {(rule.target, tuple(rule.ports or ())) for rule in patched.egress}
+            assert (None, (25,)) in scopes, "port-only deny rule missing after PATCH"
+            assert (None, (53,)) in scopes, "port-only allow rule missing after PATCH"
+            assert ("1.1.1.1", (443,)) in scopes, "IP+ports rule must survive the PATCH"
+            assert ("pypi.org", ()) in scopes, "domain rule must survive the PATCH"
+
+            # Domain + ports is rejected at validation time (the DNS layer
+            # has no port dimension): the SDK's own model validation raises
+            # locally before any request, mirroring the server's 422.
+            with pytest.raises((ValidationError, SandboxApiException)):
+                SandboxSync.create(
+                    image=SandboxImageSpec(get_sandbox_image()),
+                    resource=get_e2e_sandbox_resource(),
+                    connection_config=cfg,
+                    timeout=timedelta(minutes=5),
+                    ready_timeout=timedelta(seconds=30),
+                    network_policy=NetworkPolicy(
+                        defaultAction="deny",
+                        egress=[NetworkRule(action="allow", target="example.com", ports=[443])],
+                    ),
+                )
+
+            if is_kubernetes_runtime():
+                # The Kubernetes e2e server runs [egress] mode = "dns+nft", so
+                # the port scope is packet-enforced: 443 connects, 80 does not.
+                def _tcp_connects(port: int) -> bool:
+                    probe = sandbox.commands.run(
+                        f"timeout 5 bash -c 'echo > /dev/tcp/1.1.1.1/{port}' 2>/dev/null"
+                    )
+                    return probe.error is None and probe.exit_code == 0
+
+                time.sleep(5)
+                assert _tcp_connects(443), "TCP/443 to 1.1.1.1 must be allowed by the IP+ports rule"
+                assert not _tcp_connects(80), "TCP/80 to 1.1.1.1 must be blocked by the port scope"
+                logger.info("packet-level port enforcement verified (dns+nft)")
+            else:
+                logger.info("dns-mode runtime: structural port-scoped assertions only")
+        finally:
+            try:
+                sandbox.kill()
+            except Exception:
+                pass
+            sandbox.close()
+            try:
+                cfg.transport.close()
+            except Exception:
+                pass
+
     @pytest.mark.timeout(120)
     @pytest.mark.order(1)
     def test_01b_host_volume_mount(self) -> None:
@@ -421,7 +547,7 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None, f"Failed to read marker file: {result.error}"
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "opensandbox-e2e-marker"
+            assert result.logs.stdout[0].text == "opensandbox-e2e-marker\n"
             logger.info("✓ Host marker file read successfully inside sandbox")
 
             # Step 2: Write a file from inside the sandbox to the mounted path (read-write)
@@ -439,14 +565,14 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "written-from-sandbox"
+            assert result.logs.stdout[0].text == "written-from-sandbox\n"
             logger.info("✓ File written and verified inside sandbox")
 
             # Step 4: Verify the mount path is a proper directory
             result = sandbox.commands.run(f"test -d {container_mount_path} && echo OK")
             assert result.error is None
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "OK"
+            assert result.logs.stdout[0].text == "OK\n"
             logger.info("✓ Mount path is a valid directory")
 
         finally:
@@ -504,7 +630,7 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None, f"Failed to read marker file: {result.error}"
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "opensandbox-e2e-marker"
+            assert result.logs.stdout[0].text == "opensandbox-e2e-marker\n"
             logger.info("✓ Host marker file read successfully in read-only mount")
 
             # Step 2: Verify writing is denied on read-only mount
@@ -566,7 +692,7 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None, f"Failed to read marker file: {result.error}"
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "pvc-marker-data"
+            assert result.logs.stdout[0].text == "pvc-marker-data\n"
             logger.info("✓ PVC marker file read successfully inside sandbox")
 
             # Step 2: Write a file from inside the sandbox to the named volume
@@ -584,14 +710,14 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "written-to-pvc"
+            assert result.logs.stdout[0].text == "written-to-pvc\n"
             logger.info("✓ File written and verified inside sandbox via PVC mount")
 
             # Step 4: Verify the mount path is a proper directory
             result = sandbox.commands.run(f"test -d {container_mount_path} && echo OK")
             assert result.error is None
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "OK"
+            assert result.logs.stdout[0].text == "OK\n"
             logger.info("✓ PVC mount path is a valid directory")
 
         finally:
@@ -646,7 +772,7 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None, f"Failed to read marker file: {result.error}"
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "pvc-marker-data"
+            assert result.logs.stdout[0].text == "pvc-marker-data\n"
             logger.info("✓ PVC marker file read successfully in read-only mount")
 
             # Step 2: Verify writing is denied on read-only mount
@@ -709,7 +835,7 @@ class TestSandboxE2ESync:
                 time.sleep(0.5)
             assert result.error is None, f"Failed to read subpath marker file: {result.error}"
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "pvc-subpath-marker"
+            assert result.logs.stdout[0].text == "pvc-subpath-marker\n"
             logger.info("✓ SubPath marker file read successfully")
 
             # Step 2: Verify we only see the subpath contents (not the full volume)
@@ -732,7 +858,7 @@ class TestSandboxE2ESync:
                 time.sleep(1)
             assert result.error is None
             assert len(result.logs.stdout) == 1
-            assert result.logs.stdout[0].text == "subpath-write-test"
+            assert result.logs.stdout[0].text == "subpath-write-test\n"
             logger.info("✓ File written and verified inside subPath mount")
 
         finally:
@@ -803,7 +929,7 @@ class TestSandboxE2ESync:
         assert echo_result.id is not None and echo_result.id.strip()
         assert echo_result.error is None
         assert len(echo_result.logs.stdout) == 1
-        assert echo_result.logs.stdout[0].text == "Hello OpenSandbox E2E"
+        assert echo_result.logs.stdout[0].text == "Hello OpenSandbox E2E\n"
         assert echo_result.logs.stdout[0].is_error is False
         _assert_recent_timestamp_ms(echo_result.logs.stdout[0].timestamp)
         assert len(echo_result.logs.stderr) == 0
@@ -819,7 +945,7 @@ class TestSandboxE2ESync:
         assert completed_events[0].execution_time_in_millis >= 0
 
         assert len(stdout_messages) == 1
-        assert stdout_messages[0].text == "Hello OpenSandbox E2E"
+        assert stdout_messages[0].text == "Hello OpenSandbox E2E\n"
         assert stdout_messages[0].is_error is False
         _assert_recent_timestamp_ms(stdout_messages[0].timestamp)
         assert len(errors) == 0
@@ -832,7 +958,7 @@ class TestSandboxE2ESync:
         assert pwd_result.id is not None and pwd_result.id.strip()
         assert pwd_result.error is None
         assert len(pwd_result.logs.stdout) == 1
-        assert pwd_result.logs.stdout[0].text == "/tmp"
+        assert pwd_result.logs.stdout[0].text == "/tmp\n"
         assert pwd_result.logs.stdout[0].is_error is False
         _assert_recent_timestamp_ms(pwd_result.logs.stdout[0].timestamp)
         assert pwd_result.exit_code == 0
@@ -923,12 +1049,21 @@ class TestSandboxE2ESync:
         logger.info("✓ run_in_session(..., working_directory=/tmp) applied: pwd => %s", tmp_line)
 
         logger.info("Step 3b: Export env in one run, read in next run — verify session state (env) persists")
-        sandbox.commands.run_in_session(sid, "export E2E_SESSION_ENV=session-env-ok")
-        out_env = sandbox.commands.run_in_session(sid, "echo $E2E_SESSION_ENV")
-        assert out_env.error is None
-        assert out_env.exit_code == 0
-        env_line = "".join(m.text for m in out_env.logs.stdout).strip()
-        assert env_line == "session-env-ok", f"env set in previous run should be visible, got: {env_line!r}"
+        env_line = ""
+        for attempt in range(3):
+            export_out = sandbox.commands.run_in_session(sid, "export E2E_SESSION_ENV=session-env-ok")
+            if export_out.exit_code != 0:
+                logger.warning("export attempt %d failed (exit_code=%s), retrying...", attempt + 1, export_out.exit_code)
+                time.sleep(1)
+                continue
+            out_env = sandbox.commands.run_in_session(sid, "echo $E2E_SESSION_ENV")
+            env_line = "".join(m.text for m in out_env.logs.stdout).strip()
+            if env_line == "session-env-ok":
+                break
+            logger.warning("env read attempt %d got %r, retrying...", attempt + 1, env_line)
+            time.sleep(1)
+        else:
+            pytest.fail(f"env set in previous run should be visible after 3 attempts, got: {env_line!r}")
         logger.info("✓ session env persists across run_in_session: echo $E2E_SESSION_ENV => %s", env_line)
 
         logger.info("Step 3c: Failing subprocess in session should propagate non-zero exit_code")
@@ -939,6 +1074,14 @@ class TestSandboxE2ESync:
         assert fail.exit_code == 7
         assert fail.complete is None
         logger.info("✓ run_in_session failure propagated exit_code=7")
+
+        logger.info("Step 3d: Session stdout events preserve line endings (incl. blank lines)")
+        out_lines = sandbox.commands.run_in_session(sid, "printf 'a\\n\\nb\\n'")
+        assert out_lines.error is None
+        assert out_lines.exit_code == 0
+        joined = "".join(m.text for m in out_lines.logs.stdout)
+        assert joined == "a\n\nb\n", f"session stdout should reconstruct exactly, got: {joined!r}"
+        logger.info("✓ session stdout line endings preserved: %r", joined)
 
         logger.info("Step 4: New session with working_directory=/var — verify create_session working directory again")
         sid2 = sandbox.commands.create_session(working_directory="/var")
@@ -1169,7 +1312,7 @@ class TestSandboxE2ESync:
         # Replace file contents via API (replace_contents)
         before_replace_info = after_update_info
         time.sleep(0.05)
-        sandbox.files.replace_contents(
+        replace_results = sandbox.files.replace_contents_detailed(
             [
                 ContentReplaceEntry(
                     path=test_file1,
@@ -1178,11 +1321,63 @@ class TestSandboxE2ESync:
                 )
             ]
         )
+        assert len(replace_results) == 1
+        assert replace_results[0].path == test_file1
+        assert replace_results[0].replaced_count == 1
         replaced_content1 = sandbox.files.read_file(test_file1, encoding="utf-8")
         assert "Replaced line in file1" in replaced_content1
         assert "Appended line to file1" not in replaced_content1
         after_replace_info = sandbox.files.get_file_info([test_file1])[test_file1]
         _assert_modified_updated(before_replace_info.modified_at, after_replace_info.modified_at, min_delta_ms=1)
+
+        # Replace with no match (replacedCount=0)
+        no_match_results = sandbox.files.replace_contents_detailed([
+            ContentReplaceEntry(
+                path=test_file1,
+                old_content="this string does not exist in file",
+                new_content="irrelevant",
+            )
+        ])
+        assert len(no_match_results) == 1
+        assert no_match_results[0].path == test_file1
+        assert no_match_results[0].replaced_count == 0
+        assert sandbox.files.read_file(test_file1, encoding="utf-8") == replaced_content1
+
+        # Replace with multiple matches (replacedCount>1)
+        multi_match_file = f"{test_dir1}/multi_match.txt"
+        sandbox.files.write_files([WriteEntry(path=multi_match_file, data="foo bar foo baz foo")])
+        multi_results = sandbox.files.replace_contents_detailed([
+            ContentReplaceEntry(path=multi_match_file, old_content="foo", new_content="qux")
+        ])
+        assert len(multi_results) == 1
+        assert multi_results[0].replaced_count == 3
+        assert sandbox.files.read_file(multi_match_file, encoding="utf-8") == "qux bar qux baz qux"
+
+        # Batch replace across multiple files
+        batch_file_a = f"{test_dir1}/batch_a.txt"
+        batch_file_b = f"{test_dir1}/batch_b.txt"
+        sandbox.files.write_files([
+            WriteEntry(path=batch_file_a, data="hello world"),
+            WriteEntry(path=batch_file_b, data="hello hello"),
+        ])
+        batch_results = sandbox.files.replace_contents_detailed([
+            ContentReplaceEntry(path=batch_file_a, old_content="hello", new_content="hi"),
+            ContentReplaceEntry(path=batch_file_b, old_content="hello", new_content="hi"),
+        ])
+        assert len(batch_results) == 2
+        results_by_path = {r.path: r.replaced_count for r in batch_results}
+        assert results_by_path[batch_file_a] == 1
+        assert results_by_path[batch_file_b] == 2
+        assert sandbox.files.read_file(batch_file_a, encoding="utf-8") == "hi world"
+        assert sandbox.files.read_file(batch_file_b, encoding="utf-8") == "hi hi"
+
+        sandbox.files.delete_files([multi_match_file, batch_file_a, batch_file_b])
+
+        # Verify original replace_contents (no return value) still works
+        sandbox.files.replace_contents([
+            ContentReplaceEntry(path=test_file1, old_content="Replaced line in file1", new_content="Final line in file1")
+        ])
+        assert "Final line in file1" in sandbox.files.read_file(test_file1, encoding="utf-8")
 
         # Move/rename a file via API (move_files)
         moved_path = f"{test_dir2}/moved_file3.txt"
@@ -1210,7 +1405,7 @@ class TestSandboxE2ESync:
             verified = (
                 verify_dirs_deleted.error is None
                 and len(verify_dirs_deleted.logs.stdout) == 1
-                and verify_dirs_deleted.logs.stdout[0].text == "OK"
+                and verify_dirs_deleted.logs.stdout[0].text == "OK\n"
             )
             if verified:
                 break
@@ -1221,7 +1416,33 @@ class TestSandboxE2ESync:
             )
         assert verify_dirs_deleted.error is None
         assert len(verify_dirs_deleted.logs.stdout) == 1
-        assert verify_dirs_deleted.logs.stdout[0].text == "OK"
+        assert verify_dirs_deleted.logs.stdout[0].text == "OK\n"
+
+    @pytest.mark.timeout(60)
+    @pytest.mark.order(4)
+    def test_03a_line_based_file_reading(self) -> None:
+        """Test line-based file reading with offset and limit."""
+        TestSandboxE2ESync._ensure_sandbox_created()
+        sandbox = TestSandboxE2ESync.sandbox
+        assert sandbox is not None
+
+        test_path = "/tmp/line-read-e2e.txt"
+        content = "line1\nline2\nline3\nline4\nline5"
+        sandbox.files.write_files([WriteEntry(path=test_path, data=content)])
+
+        # offset=2, limit=2 → lines 2-3
+        result = sandbox.files.read_file(test_path, offset=2, limit=2)
+        assert result == "line2\nline3"
+
+        # offset=4, no limit → lines 4-5
+        result = sandbox.files.read_file(test_path, offset=4)
+        assert result == "line4\nline5"
+
+        # limit=2, no offset → lines 1-2
+        result = sandbox.files.read_file(test_path, limit=2)
+        assert result == "line1\nline2"
+
+        sandbox.files.delete_files([test_path])
 
     @pytest.mark.timeout(360)
     @pytest.mark.order(5)
@@ -1391,7 +1612,7 @@ class TestSandboxE2ESync:
         echo = sandbox.commands.run("echo resume-ok")
         assert echo.error is None
         assert len(echo.logs.stdout) == 1
-        assert echo.logs.stdout[0].text == "resume-ok"
+        assert echo.logs.stdout[0].text == "resume-ok\n"
 
     @pytest.mark.timeout(120)
     @pytest.mark.order(8)

@@ -1,4 +1,4 @@
-# Copyright 2026 Alibaba Group Holding Ltd.
+# Copyright 2026 The OpenSandbox Authors
 # 
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -23,7 +23,8 @@ import requests
 
 
 # Configuration defaults - can be overridden via environment variables
-DEFAULT_SERVER = os.getenv("OPENCLAW_SERVER", "http://localhost:8080")
+DEFAULT_SERVER = os.getenv("OPEN_SANDBOX_SERVER", "http://localhost:8080")
+DEFAULT_API_KEY = os.getenv("OPEN_SANDBOX_API_KEY", "")
 DEFAULT_IMAGE = os.getenv("OPENCLAW_IMAGE", "ghcr.io/openclaw/openclaw:latest")
 DEFAULT_TIMEOUT = int(os.getenv("OPENCLAW_TIMEOUT", "3600"))
 DEFAULT_TOKEN = os.getenv("OPENCLAW_TOKEN", "dummy-token-for-sandbox")
@@ -53,7 +54,8 @@ def check_openclaw(sbx: SandboxSync, port: int = DEFAULT_PORT) -> bool:
                     elapsed = time.perf_counter() - start
                     print(f"[check] sandbox ready after {elapsed:.1f}s")
                     return True
-            except Exception as exc:
+            except Exception:
+                # The gateway may still be starting; retry quietly until polling times out.
                 pass
             time.sleep(0.2)
         return False
@@ -64,13 +66,15 @@ def check_openclaw(sbx: SandboxSync, port: int = DEFAULT_PORT) -> bool:
 
 def main() -> None:
     server = DEFAULT_SERVER
+    api_key = DEFAULT_API_KEY
     image = DEFAULT_IMAGE
     timeout_seconds = DEFAULT_TIMEOUT
     token = os.getenv("OPENCLAW_GATEWAY_TOKEN", DEFAULT_TOKEN)
     port = DEFAULT_PORT
 
     print(f"Creating openclaw sandbox with image={image} on OpenSandbox server {server}...")
-    print(f"  Token: {token[:16]}..." if len(token) > 16 else f"  Token: {token}")
+    print(f"  API Key: {'[REDACTED] (set)' if api_key else '[NOT SET]'}")
+    print(f"  Token: {'[REDACTED] (set)' if token else '[NOT SET]'}")
     print(f"  Port: {port}")
     print(f"  Timeout: {timeout_seconds}s")
     
@@ -78,8 +82,8 @@ def main() -> None:
         image=image,
         timeout=timedelta(seconds=timeout_seconds),
         metadata={"example": "openclaw"},
-        entrypoint=[f"node dist/index.js gateway --bind=lan --port {port} --allow-unconfigured --verbose"],
-        connection_config=ConnectionConfigSync(domain=server),
+        entrypoint=["node", "dist/index.js", "gateway", "--bind=lan", "--port", str(port), "--allow-unconfigured", "--verbose"],
+        connection_config=ConnectionConfigSync(domain=server, api_key=api_key),
         health_check=lambda sbx: check_openclaw(sbx, port),
         # env for openclaw
         env={

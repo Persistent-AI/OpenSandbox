@@ -1,4 +1,4 @@
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -70,10 +70,6 @@ def _get_pool_service():
     return PoolService(k8s_client, namespace=config.kubernetes.namespace)
 
 
-# ============================================================================
-# Pool CRUD Endpoints
-# ============================================================================
-
 @router.post(
     "/pools",
     response_model=PoolResponse,
@@ -88,7 +84,7 @@ def _get_pool_service():
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-async def create_pool(
+def create_pool(
     request: CreatePoolRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
 ) -> PoolResponse:
@@ -121,7 +117,7 @@ async def create_pool(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-async def list_pools(
+def list_pools(
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
 ) -> ListPoolsResponse:
     """
@@ -151,7 +147,7 @@ async def list_pools(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-async def get_pool(
+def get_pool(
     pool_name: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
 ) -> PoolResponse:
@@ -182,7 +178,7 @@ async def get_pool(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-async def update_pool(
+def update_pool(
     pool_name: str,
     request: UpdatePoolRequest,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
@@ -217,7 +213,7 @@ async def update_pool(
         500: {"model": ErrorResponse, "description": "An unexpected server error occurred"},
     },
 )
-async def delete_pool(
+def delete_pool(
     pool_name: str,
     x_request_id: Optional[str] = Header(None, alias="X-Request-ID"),
 ) -> Response:

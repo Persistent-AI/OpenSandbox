@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -34,7 +35,10 @@ import (
 // CreateContext provisions a kernel-backed session and returns its ID.
 // Bash language uses Jupyter kernel like other languages; for pipe-based bash sessions use CreateBashSession (session API).
 func (c *Controller) CreateContext(req *CreateContextRequest) (string, error) {
-	// Create a new Jupyter session.
+	if c.baseURL == "" || len(c.jupyterTokens()) == 0 {
+		return "", errJupyterNotConfigured
+	}
+
 	var (
 		client  *jupyter.Client
 		session *jupytersession.Session
@@ -42,7 +46,10 @@ func (c *Controller) CreateContext(req *CreateContextRequest) (string, error) {
 	)
 
 	err = retry.OnError(kernelWaitingBackoff, func(err error) bool {
-		log.Error("failed to create session, retrying: %v", err)
+		if errors.Is(err, errJupyterNotConfigured) {
+			return false
+		}
+		log.Error("jupyter: create session failed, retrying: %v", err)
 		return err != nil
 	}, func() error {
 		client, session, err = c.createJupyterContext(*req)
@@ -58,11 +65,6 @@ func (c *Controller) CreateContext(req *CreateContextRequest) (string, error) {
 		language: req.Language,
 	}
 	c.storeJupyterKernel(session.ID, kernel)
-
-	err = c.setWorkingDir(kernel, req)
-	if err != nil {
-		return "", fmt.Errorf("failed to setup working dir: %w", err)
-	}
 
 	return session.ID, nil
 }
@@ -114,10 +116,15 @@ func (c *Controller) DeleteLanguageContext(language Language) error {
 }
 
 func (c *Controller) deleteSessionAndCleanup(session string) error {
-	if c.getJupyterKernel(session) == nil {
+	kernel := c.getJupyterKernel(session)
+	if kernel == nil {
 		return ErrContextNotFound
 	}
-	if err := c.jupyterClient().DeleteSession(session); err != nil {
+	client := kernel.client
+	if client == nil {
+		client = c.jupyterClient()
+	}
+	if err := client.DeleteSession(session); err != nil {
 		return err
 	}
 	c.jupyterClientMap.Delete(session)
@@ -145,9 +152,12 @@ func (c *Controller) newIpynbPath(sessionID, cwd string) (string, error) {
 }
 
 // createDefaultLanguageJupyterContext prewarms a session for stateless execution.
-func (c *Controller) createDefaultLanguageJupyterContext(language Language) error {
+func (c *Controller) createDefaultLanguageJupyterContext(ctx context.Context, language Language) error {
 	if c.getDefaultLanguageSession(language) != "" {
 		return nil
+	}
+	if c.baseURL == "" || len(c.jupyterTokens()) == 0 {
+		return errJupyterNotConfigured
 	}
 
 	var (
@@ -156,9 +166,18 @@ func (c *Controller) createDefaultLanguageJupyterContext(language Language) erro
 		err     error
 	)
 	err = retry.OnError(kernelWaitingBackoff, func(err error) bool {
-		log.Error("failed to create context, retrying: %v", err)
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		if errors.Is(err, errJupyterNotConfigured) {
+			return false
+		}
+		log.Error("jupyter: create default context failed, retrying: %v", err)
 		return err != nil
 	}, func() error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		client, session, err = c.createJupyterContext(CreateContextRequest{
 			Language: language,
 			Cwd:      "",
@@ -180,9 +199,24 @@ func (c *Controller) createDefaultLanguageJupyterContext(language Language) erro
 
 // createJupyterContext performs the actual context creation workflow.
 func (c *Controller) createJupyterContext(request CreateContextRequest) (*jupyter.Client, *jupytersession.Session, error) {
-	client := c.jupyterClient()
+	tokens := c.jupyterTokens()
+	if c.baseURL == "" || len(tokens) == 0 {
+		return nil, nil, errJupyterNotConfigured
+	}
 
-	kernel, err := c.searchKernel(client, request.Language)
+	var (
+		client *jupyter.Client
+		kernel string
+		err    error
+	)
+	for _, token := range tokens {
+		candidateClient := c.jupyterClientWithToken(token)
+		kernel, err = c.searchKernel(candidateClient, request.Language)
+		if err == nil {
+			client = candidateClient
+			break
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -217,21 +251,24 @@ func (c *Controller) createJupyterContext(request CreateContextRequest) (*jupyte
 	return client, jupyterSession, nil
 }
 
-// storeJupyterKernel caches a session -> kernel mapping.
 func (c *Controller) storeJupyterKernel(sessionID string, kernel *jupyterKernel) {
 	c.jupyterClientMap.Store(sessionID, kernel)
 }
 
 func (c *Controller) jupyterClient() *jupyter.Client {
+	return c.jupyterClientWithToken(c.jupyterToken())
+}
+
+func (c *Controller) jupyterClientWithToken(token string) *jupyter.Client {
 	httpClient := &http.Client{
 		Transport: &jupyter.AuthTransport{
-			Token: c.token,
+			Token: token,
 			Base:  http.DefaultTransport,
 		},
 	}
 
 	return jupyter.NewClient(c.baseURL,
-		jupyter.WithToken(c.token),
+		jupyter.WithToken(token),
 		jupyter.WithHTTPClient(httpClient))
 }
 

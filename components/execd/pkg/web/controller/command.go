@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,7 +29,6 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-// RunCommand executes a shell command and streams the output via SSE.
 func (c *CodeInterpretingController) RunCommand() {
 	var request model.RunCommandRequest
 	if err := c.bindJSON(&request); err != nil {
@@ -52,7 +51,6 @@ func (c *CodeInterpretingController) RunCommand() {
 	}
 
 	ctx, cancel := context.WithCancel(c.ctx.Request.Context())
-	defer cancel()
 	execStart := time.Now()
 	var recordOnce sync.Once
 	recordExecution := func(result string) {
@@ -67,40 +65,66 @@ func (c *CodeInterpretingController) RunCommand() {
 	}
 
 	runCodeRequest := c.buildExecuteCommandRequest(request)
-	eventsHandler := c.setServerEventsHandler(ctx)
-	origComplete := eventsHandler.OnExecuteComplete
+	eventsHandler, stopSSE := c.setServerEventsHandler(ctx)
+
+	// completeCh is closed when OnExecuteComplete fires, meaning the final SSE
+	// event has been written and flushed. We only wait for this callback as a
+	// safety check and then return immediately to avoid fixed tail latency.
+	completeCh := make(chan struct{})
+	var completeOnce sync.Once
+	signalComplete := func() {
+		completeOnce.Do(func() {
+			close(completeCh)
+		})
+	}
 	eventsHandler.OnExecuteComplete = func(executionTime time.Duration) {
-		origComplete(executionTime)
+		var exitCode *int
+		if !request.Background {
+			// The foreground runtime invokes this hook only after a successful wait.
+			code := 0
+			exitCode = &code
+		}
+		c.writeExecutionComplete(executionTime, exitCode)
 		recordExecution("success")
+		signalComplete()
 	}
 	origError := eventsHandler.OnExecuteError
 	eventsHandler.OnExecuteError = func(err *execute.ErrorOutput) {
 		origError(err)
 		recordExecution("failure")
+		signalComplete()
 	}
 	runCodeRequest.Hooks = eventsHandler
 
-	c.setupSSEResponse()
+	// Cancel the context first (signals the ping goroutine to stop), then
+	// wait for it to fully exit before the handler returns. This prevents
+	// the ping goroutine from writing to the response after Go's net/http
+	// closes the response writer.
+	defer func() { cancel(); stopSSE() }()
+
+	// SSE headers are committed lazily on the first event write
+	// (see writeSingleEvent), so a synchronous error from Execute below can
+	// still be surfaced as a structured JSON error response.
 	err = codeRunner.Execute(runCodeRequest)
 	if err != nil {
 		recordExecution("failure")
-		c.RespondError(
-			http.StatusInternalServerError,
-			model.ErrorCodeRuntimeError,
-			fmt.Sprintf("error running commands %v", err),
-		)
+		c.respondRunError(runCodeRequest.Hooks, completeCh, fmt.Sprintf("error running commands %v", err))
 		return
 	}
 
+	waitForExecutionComplete(ctx, completeCh)
+
+	// Keep the SSE connection alive briefly so clients can read all
+	// buffered events and downstream components (e.g. egress sidecar)
+	// have time to synchronise state changes that were triggered
+	// during command execution.
 	time.Sleep(flag.ApiGracefulShutdownTimeout)
 }
 
-// InterruptCommand stops a running shell command session.
 func (c *CodeInterpretingController) InterruptCommand() {
 	c.interrupt()
 }
 
-// GetCommandStatus returns command status by id.
 func (c *CodeInterpretingController) GetCommandStatus() {
 	commandID := c.ctx.Param("id")
 	if commandID == "" {
@@ -131,7 +155,6 @@ func (c *CodeInterpretingController) GetCommandStatus() {
 	c.RespondSuccess(resp)
 }
 
-// GetBackgroundCommandOutput returns accumulated stdout/stderr for a command session as plain text.
 func (c *CodeInterpretingController) GetBackgroundCommandOutput() {
 	id := c.ctx.Param("id")
 	if id == "" {
@@ -157,6 +180,7 @@ func (c *CodeInterpretingController) buildExecuteCommandRequest(request model.Ru
 		return &runtime.ExecuteCodeRequest{
 			Language: runtime.BackgroundCommand,
 			Code:     request.Command,
+			Argv:     request.Argv,
 			Cwd:      request.Cwd,
 			Timeout:  timeout,
 			Gid:      request.Gid,
@@ -167,6 +191,7 @@ func (c *CodeInterpretingController) buildExecuteCommandRequest(request model.Ru
 		return &runtime.ExecuteCodeRequest{
 			Language: runtime.Command,
 			Code:     request.Command,
+			Argv:     request.Argv,
 			Cwd:      request.Cwd,
 			Timeout:  timeout,
 			Gid:      request.Gid,

@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,7 +18,9 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -32,7 +34,6 @@ import (
 	"github.com/alibaba/opensandbox/execd/pkg/web/model"
 )
 
-// FilesystemController handles file system operations.
 type FilesystemController struct {
 	*basicController
 }
@@ -42,7 +43,7 @@ func NewFilesystemController(ctx *gin.Context) *FilesystemController {
 }
 
 func (c *FilesystemController) handleFileError(err error) {
-	if os.IsNotExist(err) {
+	if errors.Is(err, fs.ErrNotExist) {
 		c.RespondError(
 			http.StatusNotFound,
 			model.ErrorCodeFileNotFound,
@@ -57,7 +58,6 @@ func (c *FilesystemController) handleFileError(err error) {
 	}
 }
 
-// GetFilesInfo retrieves metadata for specified file paths
 func (c *FilesystemController) GetFilesInfo() {
 	rec := beginFilesystemMetric("info")
 	defer rec.Finish(c.basicController)
@@ -83,7 +83,6 @@ func (c *FilesystemController) GetFilesInfo() {
 	c.RespondSuccess(resp)
 }
 
-// RemoveFiles deletes specified files
 func (c *FilesystemController) RemoveFiles() {
 	rec := beginFilesystemMetric("delete")
 	defer rec.Finish(c.basicController)
@@ -104,7 +103,6 @@ func (c *FilesystemController) RemoveFiles() {
 	c.RespondSuccess(nil)
 }
 
-// ChmodFiles changes file permissions for specified files
 func (c *FilesystemController) ChmodFiles() {
 	rec := beginFilesystemMetric("chmod")
 	defer rec.Finish(c.basicController)
@@ -135,7 +133,6 @@ func (c *FilesystemController) ChmodFiles() {
 	c.RespondSuccess(nil)
 }
 
-// RenameFiles renames or moves files to new paths
 func (c *FilesystemController) RenameFiles() {
 	rec := beginFilesystemMetric("rename")
 	defer rec.Finish(c.basicController)
@@ -161,7 +158,6 @@ func (c *FilesystemController) RenameFiles() {
 	c.RespondSuccess(nil)
 }
 
-// MakeDirs creates directories with specified permissions
 func (c *FilesystemController) MakeDirs() {
 	rec := beginFilesystemMetric("mkdir")
 	defer rec.Finish(c.basicController)
@@ -187,7 +183,6 @@ func (c *FilesystemController) MakeDirs() {
 	c.RespondSuccess(nil)
 }
 
-// RemoveDirs recursively removes directories
 func (c *FilesystemController) RemoveDirs() {
 	rec := beginFilesystemMetric("rmdir")
 	defer rec.Finish(c.basicController)
@@ -217,7 +212,125 @@ func (c *FilesystemController) RemoveDirs() {
 	c.RespondSuccess(nil)
 }
 
-// SearchFiles searches for files matching a pattern in a directory
+func (c *FilesystemController) ListDirectory() {
+	rec := beginFilesystemMetric("listdir")
+	defer rec.Finish(c.basicController)
+
+	path := c.ctx.Query("path")
+	if path == "" {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeMissingQuery,
+			"missing query parameter 'path'",
+		)
+		return
+	}
+
+	depth := 1
+	if rawDepth := c.ctx.Query("depth"); rawDepth != "" {
+		parsedDepth, err := strconv.Atoi(rawDepth)
+		if err != nil || parsedDepth < 0 {
+			c.RespondError(
+				http.StatusBadRequest,
+				model.ErrorCodeInvalidRequest,
+				fmt.Sprintf("invalid query parameter 'depth': %s", rawDepth),
+			)
+			return
+		}
+		depth = parsedDepth
+	}
+
+	path, err := pathutil.ExpandAbsPath(path)
+	if err != nil {
+		c.RespondError(
+			http.StatusInternalServerError,
+			model.ErrorCodeRuntimeError,
+			fmt.Sprintf("error converting path %s to absolute. %v", path, err),
+		)
+		return
+	}
+
+	// Use Lstat so a symlink passed as the root is detected and rejected
+	// rather than silently followed: /directories/list never traverses
+	// symlinks (see the public spec), so listing through a symlink-as-root
+	// would expose a different subtree than the caller asked for.
+	info, err := os.Lstat(path)
+	if err != nil {
+		c.handleFileError(err)
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is a symbolic link, refusing to traverse: %s", path),
+		)
+		return
+	}
+	if !info.IsDir() {
+		c.RespondError(
+			http.StatusBadRequest,
+			model.ErrorCodeInvalidRequest,
+			fmt.Sprintf("path is not a directory: %s", path),
+		)
+		return
+	}
+
+	entries, err := listDirectoryEntries(path, depth)
+	if err != nil {
+		c.RespondError(
+			http.StatusInternalServerError,
+			model.ErrorCodeRuntimeError,
+			fmt.Sprintf("error listing directory %s. %v", path, err),
+		)
+		return
+	}
+
+	rec.MarkSuccess()
+	c.RespondSuccess(entries)
+}
+
+func listDirectoryEntries(root string, maxDepth int) ([]model.FileInfo, error) {
+	entries := make([]model.FileInfo, 0, 16)
+	if maxDepth == 0 {
+		return entries, nil
+	}
+
+	var walk func(string, int) error
+	walk = func(dir string, currentDepth int) error {
+		dirEntries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+
+		for _, entry := range dirEntries {
+			if isUploadStagingName(entry.Name()) {
+				continue
+			}
+			entryPath := filepath.Join(dir, entry.Name())
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+
+			entryInfo, err := buildFileInfo(entryPath, info)
+			if err != nil {
+				return err
+			}
+			entries = append(entries, entryInfo)
+
+			if entry.IsDir() && currentDepth+1 < maxDepth {
+				if err := walk(entryPath, currentDepth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	return entries, walk(root, 0)
+}
+
 func (c *FilesystemController) SearchFiles() {
 	rec := beginFilesystemMetric("search")
 	defer rec.Finish(c.basicController)
@@ -255,13 +368,16 @@ func (c *FilesystemController) SearchFiles() {
 
 	files := make([]model.FileInfo, 0, 16)
 	err = filepath.Walk(path, func(filePath string, info os.FileInfo, err error) error {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("error accessing path %s: %w", filePath, err)
 		}
 		if info.IsDir() {
+			return nil
+		}
+		if isUploadStagingName(info.Name()) {
 			return nil
 		}
 
@@ -271,21 +387,11 @@ func (c *FilesystemController) SearchFiles() {
 		}
 
 		if match {
-			files = append(files, model.FileInfo{
-				Path:       filePath,
-				Size:       info.Size(),
-				ModifiedAt: info.ModTime(),
-				CreatedAt:  getFileCreateTime(info),
-				Permission: model.Permission{
-					Owner: "",
-					Group: "",
-					Mode: func() int {
-						mode := strconv.FormatInt(int64(info.Mode().Perm()), 8)
-						i, _ := strconv.Atoi(mode)
-						return i
-					}(),
-				},
-			})
+			fileInfo, err := buildFileInfo(filePath, info)
+			if err != nil {
+				return err
+			}
+			files = append(files, fileInfo)
 		}
 
 		return nil
@@ -304,10 +410,11 @@ func (c *FilesystemController) SearchFiles() {
 	c.RespondSuccess(files)
 }
 
-// ReplaceContent replaces text content in specified files
 func (c *FilesystemController) ReplaceContent() {
 	rec := beginFilesystemMetric("replace")
 	defer rec.Finish(c.basicController)
+
+	verbose := c.ctx.Query("verbose") == "true"
 
 	var request map[string]model.ReplaceFileContentItem
 	if err := c.bindJSON(&request); err != nil {
@@ -319,7 +426,13 @@ func (c *FilesystemController) ReplaceContent() {
 		return
 	}
 
+	var results map[string]model.ReplaceFileContentResult
+	if verbose {
+		results = make(map[string]model.ReplaceFileContentResult)
+	}
+
 	for file, item := range request {
+		origPath := file
 		file, err := pathutil.ExpandAbsPath(file)
 		if err != nil {
 			c.handleFileError(err)
@@ -344,15 +457,31 @@ func (c *FilesystemController) ReplaceContent() {
 		}
 		mode := fileInfo.Mode()
 
-		newContent := strings.ReplaceAll(string(content), item.Old, item.New)
+		if item.Old == "" {
+			c.RespondError(http.StatusBadRequest, model.ErrorCodeInvalidRequest, "old content must not be empty")
+			return
+		}
+
+		contentStr := string(content)
+		newContent := strings.ReplaceAll(contentStr, item.Old, item.New)
 
 		err = os.WriteFile(file, []byte(newContent), mode)
 		if err != nil {
 			c.handleFileError(err)
 			return
 		}
+
+		if verbose {
+			results[origPath] = model.ReplaceFileContentResult{
+				ReplacedCount: strings.Count(contentStr, item.Old),
+			}
+		}
 	}
 
 	rec.MarkSuccess()
-	c.RespondSuccess(nil)
+	if verbose {
+		c.RespondSuccess(results)
+	} else {
+		c.RespondSuccess(nil)
+	}
 }

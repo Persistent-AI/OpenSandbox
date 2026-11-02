@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -68,21 +68,12 @@ func getLogger() slogger.Logger {
 	return l
 }
 
-func Debug(format string, args ...any) {
-	getLogger().Debugf(format, args...)
-}
-
 func Info(format string, args ...any) {
 	getLogger().Infof(format, args...)
 }
 
 func Warn(format string, args ...any) {
 	getLogger().Warnf(format, args...)
-}
-
-// Warning is an alias to Warn for compatibility.
-func Warning(format string, args ...any) {
-	Warn(format, args...)
 }
 
 func Error(format string, args ...any) {

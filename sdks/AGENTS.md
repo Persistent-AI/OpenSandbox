@@ -14,7 +14,8 @@ If the task is driven by spec changes, also read `../specs/AGENTS.md`.
 ## Key Areas
 
 - `sandbox/python`, `sandbox/javascript`, `sandbox/kotlin`, `sandbox/csharp`, `sandbox/go`
-- `code-interpreter/python`, `code-interpreter/javascript`, `code-interpreter/kotlin`, `code-interpreter/csharp`
+- `code-interpreter/python`, `code-interpreter/javascript`, `code-interpreter/csharp`
+- `sandbox/kotlin/code-interpreter`
 - `mcp/sandbox/python`
 - Workspace config in `package.json`, `pnpm-workspace.yaml`, and shared build files
 
@@ -99,7 +100,7 @@ Kotlin sandbox SDK:
 ```bash
 cd sdks/sandbox/kotlin
 ./gradlew :sandbox-api:generateLifecycleApi :sandbox-api:generateExecdApi :sandbox-api:generateEgressApi
-./gradlew spotlessApply :sandbox:test
+./gradlew spotlessApply :sandbox:test :code-interpreter:test
 ```
 
 Go sandbox SDK:
@@ -120,6 +121,7 @@ Always:
 - Keep package-local validation fast before widening to multi-language verification.
 - Match public behavior across languages unless a documented platform constraint prevents it.
 - Keep wire-format units and public SDK units separate. Public SDK interfaces should expose time durations as language-native duration types where available (`timedelta`, `Duration`) or otherwise as explicitly second-based fields such as `timeoutSeconds`.
+- For Kotlin SDK public APIs intended for Java interoperability, do not expose Kotlin value classes such as `kotlin.time.Duration`; they are JVM-name-mangled and can be inaccessible from Java. Prefer `java.time.Duration` or explicit primitive wire units at the public boundary, with deprecated Kotlin-friendly overloads when needed for migration.
 
 Ask first:
 

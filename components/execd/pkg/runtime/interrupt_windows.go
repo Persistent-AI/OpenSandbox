@@ -1,4 +1,4 @@
-// Copyright 2025 Alibaba Group Holding Ltd.
+// Copyright 2025 The OpenSandbox Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -32,11 +32,17 @@ func (c *Controller) Interrupt(sessionID string) error {
 	switch {
 	case c.getJupyterKernel(sessionID) != nil:
 		kernel := c.getJupyterKernel(sessionID)
-		log.Warning("Interrupting Jupyter kernel %s", kernel.kernelID)
+		log.Warn("jupyter: interrupt kernel %s", kernel.kernelID)
 		return kernel.client.InterruptKernel(kernel.kernelID)
 	case c.getCommandKernel(sessionID) != nil:
-		kernel := c.getCommandKernel(sessionID)
-		return c.killPid(kernel.pid)
+		// Guard against a stale PID after the command has finished: the
+		// kernel is retained in commandClientMap, so a late Interrupt could
+		// otherwise terminate an unrelated process that reused the PID.
+		snapshot := c.commandSnapshot(sessionID)
+		if snapshot == nil || !snapshot.running || snapshot.pid <= 0 {
+			return fmt.Errorf("command session %s is not running", sessionID)
+		}
+		return c.killPid(snapshot.pid)
 	default:
 		return errors.New("no such session")
 	}
@@ -48,7 +54,7 @@ func (c *Controller) killPid(pid int) error {
 	if err != nil {
 		return err
 	}
-	log.Warning("Attempting to terminate process %d", pid)
+	log.Warn("interrupt: terminating process %d", pid)
 
 	if err := process.Kill(); err != nil {
 		return fmt.Errorf("failed to kill process %d: %w", pid, err)
@@ -64,7 +70,7 @@ func (c *Controller) killPid(pid int) error {
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
-		log.Warning("Process %d kill wait timed out", pid)
+		log.Warn("interrupt: process %d kill wait timed out", pid)
 	}
 
 	return nil

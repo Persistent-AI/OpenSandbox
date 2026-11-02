@@ -1,4 +1,4 @@
-# Copyright 2026 Alibaba Group Holding Ltd.
+# Copyright 2026 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,44 +15,115 @@
 """
 API routes for OpenSandbox DevOps diagnostics.
 
-All endpoints return plain text for easy consumption by humans and AI agents.
+Requests that include ``scope`` target the stable Diagnostics API and return an
+inline JSON descriptor. Requests without ``scope`` preserve the deprecated
+DevOps plain-text behavior for legacy humans, agents, and CLI clients.
 """
 
 import logging
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Query, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from opensandbox_server.api.lifecycle import sandbox_service
+from opensandbox_server.services.diagnostics import DiagnosticContext, DiagnosticResult
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["DevOps"])
 
 
 @router.get(
+    "/sandboxes/{sandbox_id}/diagnostics/context",
+    response_model=DiagnosticContext,
+    response_model_exclude_none=True,
+    responses={404: {"description": "Sandbox not found"}, 501: {"description": "Not implemented"}},
+)
+def get_sandbox_diagnostic_context(sandbox_id: str) -> DiagnosticContext:
+    """Identify the runtime backend and its diagnostic identifiers."""
+    return sandbox_service.get_sandbox_diagnostic_context(sandbox_id)
+
+
+def _diagnostic_inline_response(
+    result: DiagnosticResult,
+) -> JSONResponse:
+    """Build a Diagnostics API descriptor for inline plain-text content."""
+    payload: dict[str, object] = {
+        "sandboxId": result.sandbox_id,
+        "kind": result.kind,
+        "scope": result.scope,
+        "delivery": "inline",
+        "contentType": "text/plain; charset=utf-8",
+        "content": result.content,
+        "contentLength": len(result.content.encode("utf-8")),
+        "truncated": result.truncated,
+    }
+    if result.warnings:
+        payload["warnings"] = list(result.warnings)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=payload)
+
+
+def _deprecated_plain_text_response(content: str) -> PlainTextResponse:
+    return PlainTextResponse(
+        content=content,
+        headers={"Deprecation": "true"},
+    )
+
+
+@router.get(
     "/sandboxes/{sandbox_id}/diagnostics/logs",
-    response_class=PlainTextResponse,
+    response_model=None,
     status_code=status.HTTP_200_OK,
     responses={
-        200: {"description": "Container logs as plain text", "content": {"text/plain": {}}},
+        200: {
+            "description": "Stable JSON descriptor, or deprecated text when scope is omitted",
+            "content": {"application/json": {}, "text/plain": {}},
+        },
+        400: {"description": "Unsupported diagnostics scope"},
         404: {"description": "Sandbox not found"},
     },
 )
 def get_sandbox_logs(
     sandbox_id: str,
-    tail: int = Query(100, ge=1, le=10000, description="Number of trailing log lines"),
-    since: Optional[str] = Query(None, description="Only return logs newer than this duration (e.g. 10m, 1h)"),
-) -> PlainTextResponse:
-    """Retrieve container logs for a sandbox."""
-    text = sandbox_service.get_sandbox_logs(sandbox_id, tail=tail, since=since)
-    return PlainTextResponse(content=text)
+    scope: Optional[str] = Query(
+        None,
+        description="Required for stable Diagnostics JSON responses. Omit only for deprecated plain-text logs.",
+    ),
+    tail: int = Query(
+        100,
+        ge=1,
+        le=10000,
+        deprecated=True,
+        description="Deprecated plain-text logs only. Number of trailing log lines.",
+    ),
+    since: Optional[str] = Query(
+        None,
+        deprecated=True,
+        description="Deprecated plain-text logs only. Only return logs newer than this duration (e.g. 10m, 1h).",
+    ),
+    container: Optional[str] = Query(
+        None,
+        deprecated=True,
+        description=(
+            "Deprecated plain-text logs only. Container name to read logs from. "
+            "Defaults to the canonical user container (typically 'sandbox') when "
+            "the runtime supports multi-container pods."
+        ),
+    ),
+) -> JSONResponse | PlainTextResponse:
+    """Retrieve diagnostic logs for a sandbox."""
+    if scope is not None:
+        result = sandbox_service.get_sandbox_log_diagnostics(sandbox_id, scope)
+        return _diagnostic_inline_response(result)
+    text = sandbox_service.get_sandbox_logs(sandbox_id, tail=tail, since=since, container=container)
+    return _deprecated_plain_text_response(text)
 
 
 @router.get(
     "/sandboxes/{sandbox_id}/diagnostics/inspect",
     response_class=PlainTextResponse,
     status_code=status.HTTP_200_OK,
+    deprecated=True,
     responses={
         200: {"description": "Container inspection as plain text", "content": {"text/plain": {}}},
         404: {"description": "Sandbox not found"},
@@ -66,26 +137,44 @@ def get_sandbox_inspect(sandbox_id: str) -> PlainTextResponse:
 
 @router.get(
     "/sandboxes/{sandbox_id}/diagnostics/events",
-    response_class=PlainTextResponse,
+    response_model=None,
     status_code=status.HTTP_200_OK,
     responses={
-        200: {"description": "Sandbox events as plain text", "content": {"text/plain": {}}},
+        200: {
+            "description": "Stable JSON descriptor, or deprecated text when scope is omitted",
+            "content": {"application/json": {}, "text/plain": {}},
+        },
+        400: {"description": "Unsupported diagnostics scope"},
         404: {"description": "Sandbox not found"},
     },
 )
 def get_sandbox_events(
     sandbox_id: str,
-    limit: int = Query(50, ge=1, le=500, description="Maximum number of events to return"),
-) -> PlainTextResponse:
-    """Retrieve events related to a sandbox."""
+    scope: Optional[str] = Query(
+        None,
+        description="Required for stable Diagnostics JSON responses. Omit only for deprecated plain-text events.",
+    ),
+    limit: int = Query(
+        50,
+        ge=1,
+        le=500,
+        deprecated=True,
+        description="Deprecated plain-text events only. Maximum number of events to return.",
+    ),
+) -> JSONResponse | PlainTextResponse:
+    """Retrieve diagnostic events for a sandbox."""
+    if scope is not None:
+        result = sandbox_service.get_sandbox_event_diagnostics(sandbox_id, scope)
+        return _diagnostic_inline_response(result)
     text = sandbox_service.get_sandbox_events(sandbox_id, limit=limit)
-    return PlainTextResponse(content=text)
+    return _deprecated_plain_text_response(text)
 
 
 @router.get(
     "/sandboxes/{sandbox_id}/diagnostics/summary",
     response_class=PlainTextResponse,
     status_code=status.HTTP_200_OK,
+    deprecated=True,
     responses={
         200: {"description": "Combined diagnostics summary as plain text", "content": {"text/plain": {}}},
         404: {"description": "Sandbox not found"},
@@ -114,10 +203,9 @@ def get_sandbox_diagnostics_summary(
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Failed to collect sandbox inspect diagnostics for %s", sandbox_id)
+        logger.exception(f"Failed to collect sandbox inspect diagnostics for {sandbox_id}")
         sections.append("[error] Failed to collect inspect diagnostics.")
 
-    # Events
     sections.append("")
     sections.append("-" * 40)
     sections.append("EVENTS")
@@ -127,20 +215,19 @@ def get_sandbox_diagnostics_summary(
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Failed to collect sandbox event diagnostics for %s", sandbox_id)
+        logger.exception(f"Failed to collect sandbox event diagnostics for {sandbox_id}")
         sections.append("[error] Failed to collect event diagnostics.")
 
-    # Logs
     sections.append("")
     sections.append("-" * 40)
-    sections.append("LOGS (last {} lines)".format(tail))
+    sections.append(f"LOGS (last {tail} lines)")
     sections.append("-" * 40)
     try:
         sections.append(sandbox_service.get_sandbox_logs(sandbox_id, tail=tail))
     except HTTPException:
         raise
     except Exception:
-        logger.exception("Failed to collect sandbox log diagnostics for %s", sandbox_id)
+        logger.exception(f"Failed to collect sandbox log diagnostics for {sandbox_id}")
         sections.append("[error] Failed to collect log diagnostics.")
 
     return PlainTextResponse(content="\n".join(sections) + "\n")

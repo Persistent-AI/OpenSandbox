@@ -1,5 +1,5 @@
 #
-# Copyright 2025 Alibaba Group Holding Ltd.
+# Copyright 2025 The OpenSandbox Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -60,6 +60,7 @@ async def test_sandbox_close_does_not_close_user_transport() -> None:
         health_service=_NoopService(),
         metrics_service=_NoopService(),
         egress_service=_NoopEgressService(),
+        diagnostics_service=_NoopService(),
         connection_config=cfg,
         custom_health_check=None,
     )
